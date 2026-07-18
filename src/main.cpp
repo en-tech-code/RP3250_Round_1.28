@@ -3,6 +3,7 @@
 #include <Wire.h>
 #include <Arduino_GFX_Library.h>
 #include <EEPROM.h>
+#include <USB.h>
 #include <pico/bootrom.h>
 #include <ctype.h>
 #include <string.h>
@@ -28,18 +29,21 @@ static constexpr int PIN_TOUCH_SCL =  7;
 static constexpr int PIN_TOUCH_RST = 22;
 static constexpr int PIN_TOUCH_INT = 21;
 
+// Battery voltage sense input on Waveshare RP2350-LCD-1.28.
+// GPIO29 is ADC3 and reads VBAT through the onboard divider.
 static constexpr int PIN_BAT_ADC = 29;
 
 // ADC reference and divider values for battery measurement.
 // If your board uses a different divider, update these values.
 static constexpr float ADC_REF_VOLTAGE = 3.3f;
 static constexpr int ADC_MAX = 4095;
-static constexpr float BATTERY_DIVIDER_RATIO = 2.0f;
-static constexpr float BATTERY_EMPTY_VOLTAGE = 3.20f;
-static constexpr float BATTERY_LOW_VOLTAGE = 3.55f;
+static constexpr float BATTERY_DIVIDER_RATIO = 3.04f;
+static constexpr uint32_t BATTERY_RATE_SAMPLE_MS = 5000;
+static constexpr float BATTERY_EMPTY_VOLTAGE = 2.50f;
+static constexpr float BATTERY_LOW_VOLTAGE = 3.10f;
 static constexpr float BATTERY_NOMINAL_VOLTAGE = 3.70f;
 static constexpr float BATTERY_FULL_VOLTAGE = 4.20f;
-static constexpr int BATTERY_LOW_PERCENT = 15;
+static constexpr int BATTERY_LOW_PERCENT = 20;
 static constexpr int BATTERY_CRITICAL_PERCENT = 5;
 static constexpr uint32_t HEALTH_LOG_INTERVAL_MS = 10000;
 static constexpr uint32_t UI_INTERVAL_CLOCK_MS = 100;
@@ -100,8 +104,21 @@ enum UiPage : uint8_t {
 
 enum SettingsMenuOption : uint8_t {
   SettingsNone = 0,
-  SettingsClockAdjust = 1,
-  SettingsCount = 2
+  SettingsRoot = 1,
+  SettingsClockAdjust = 2,
+  SettingsThemeColor = 3,
+  SettingsBrightness = 4,
+  SettingsCount = 5
+};
+
+enum ValuePickerTarget : uint8_t {
+  PickerNone = 0,
+  PickerClockHour = 1,
+  PickerClockMinute = 2,
+  PickerClockSecond = 3,
+  PickerThemeR = 4,
+  PickerThemeG = 5,
+  PickerThemeB = 6
 };
 
 Arduino_DataBus *bus = nullptr;
@@ -146,6 +163,7 @@ static int lastClockPct = -1;
 static int lastBatteryPct = -1;
 static int lastBatteryCentivolts = -1;
 static int lastBatteryWarnLevel = -1;
+static bool lastBatteryUsbConnected = false;
 static int lastTouchRawX = -1;
 static int lastTouchRawY = -1;
 static int lastTouchMapX = -1;
@@ -171,8 +189,24 @@ static float filtGyroZ = 0.0f;
 static float filtTemp = 0.0f;
 static int settingsEditHour = 12;
 static int settingsEditMinute = 0;
+static int settingsEditSecond = 0;
 static bool settingsTouchLatch = false;
 static int settingsClockAdjustMode = 0;
+static int brightnessLevel = 255;
+static int clockThemeR = 0;
+static int clockThemeG = 255;
+static int clockThemeB = 255;
+static int themeSliderActive = 0;
+static int pickerTarget = PickerNone;
+static int pickerStartValue = 0;
+static int pickerMaxValue = 0;
+static bool pickerDragging = false;
+static int pickerDragStartY = -1;
+static int pickerDragStartValue = 0;
+static uint32_t pickerDragStartMs = 0;
+static bool pickerAutoScrollActive = false;
+static int pickerAutoScrollDir = 0;
+static uint32_t pickerAutoScrollLastStepMs = 0;
 static bool batteryFilterInitialized = false;
 static float filteredBatteryVoltage = BATTERY_NOMINAL_VOLTAGE;
 static bool analogFaceDrawn = false;
@@ -202,9 +236,36 @@ void drawStopwatchMainTime(uint32_t ms);
 void drawStopwatchLapLines();
 void drawStopwatchButtons();
 void handleStopwatchLapScroll(uint16_t rawX, uint16_t rawY, bool touched);
+void applyBrightness();
+float batteryPercentFromVoltageFloat(float vbat);
+float readBatteryVoltage();
+int batteryPercentFromVoltage(float vbat);
+bool usbPowerConnected();
+int stableBatteryPercent(float vbat);
+
+uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+  return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+uint16_t currentClockTextColor() {
+  return rgb565(static_cast<uint8_t>(clockThemeR), static_cast<uint8_t>(clockThemeG),
+                static_cast<uint8_t>(clockThemeB));
+}
 
 float lowPass(float prev, float current, float alpha) {
   return (prev * (1.0f - alpha)) + (current * alpha);
+}
+
+bool usbPowerConnected() {
+  return tud_mounted();
+}
+
+void applyBrightness() {
+  analogWrite(PIN_TFT_BL, brightnessLevel);
+}
+
+int stableBatteryPercent(float vbat) {
+  return batteryPercentFromVoltage(vbat);
 }
 
 void resetUiCaches() {
@@ -214,6 +275,7 @@ void resetUiCaches() {
   lastBatteryPct = -1;
   lastBatteryCentivolts = -1;
   lastBatteryWarnLevel = -1;
+  lastBatteryUsbConnected = false;
   lastTouchRawX = -1;
   lastTouchRawY = -1;
   lastTouchMapX = -1;
@@ -321,7 +383,47 @@ void processSerialCommand(const char *cmd) {
   }
 
   if (strcmp(cmd, "help") == 0) {
-    Serial.println("Commands: help, bootsel, uf2");
+    Serial.println("Commands: help, bootsel, uf2, bat, bat_raw, bat_curve, bat_test <voltage>");
+    return;
+  }
+
+  if (strcmp(cmd, "bat") == 0) {
+    float vbat = readBatteryVoltage();
+    int pct = stableBatteryPercent(vbat);
+    Serial.printf("Battery: %.3fV (%d%%)\n", vbat, pct);
+    return;
+  }
+
+  if (strcmp(cmd, "bat_raw") == 0) {
+    constexpr int BATTERY_SAMPLE_COUNT = 8;
+    uint32_t rawTotal = 0;
+    for (int sample = 0; sample < BATTERY_SAMPLE_COUNT; ++sample) {
+      rawTotal += static_cast<uint32_t>(analogRead(PIN_BAT_ADC));
+    }
+    float rawAverage = static_cast<float>(rawTotal) / BATTERY_SAMPLE_COUNT;
+    float adcVoltage = (rawAverage / ADC_MAX) * ADC_REF_VOLTAGE;
+    float measuredVoltage = adcVoltage * BATTERY_DIVIDER_RATIO;
+    Serial.printf("Battery raw: avg=%.1f adc=%.3fV vbat=%.3fV\n", rawAverage, adcVoltage, measuredVoltage);
+    return;
+  }
+
+  if (strcmp(cmd, "bat_curve") == 0) {
+    const float points[] = {3.20f, 3.30f, 3.40f, 3.50f, 3.60f, 3.70f, 3.80f, 3.90f, 4.00f, 4.10f, 4.20f};
+    for (float voltage : points) {
+      Serial.printf("curve %.2fV -> %d%%\n", voltage, batteryPercentFromVoltage(voltage));
+    }
+    return;
+  }
+
+  if (strncmp(cmd, "bat_test ", 9) == 0) {
+    // Parse voltage from "bat_test 3.7" format
+    float testVoltage = atof(cmd + 9);
+    if (testVoltage >= 3.0f && testVoltage <= 4.3f) {
+      int pct = batteryPercentFromVoltage(testVoltage);
+      Serial.printf("Test: %.3fV -> %d%%\n", testVoltage, pct);
+    } else {
+      Serial.println("Invalid voltage (range 3.0-4.3V)");
+    }
     return;
   }
 
@@ -397,19 +499,61 @@ float readBatteryVoltage() {
   return filteredBatteryVoltage;
 }
 
+float batteryPercentFromVoltageFloat(float vbat) {
+  struct BatteryPoint {
+    float voltage;
+    float percent;
+  };
+
+  static constexpr BatteryPoint BATTERY_CURVE[] = {
+      {2.50f, 0.0f},
+      {2.66f, 5.0f},
+      {2.90f, 12.0f},
+      {3.05f, 18.0f},
+      {3.20f, 28.0f},
+      {3.35f, 40.0f},
+      {3.50f, 55.0f},
+      {3.60f, 66.0f},
+      {3.70f, 76.0f},
+      {3.85f, 88.0f},
+      {4.00f, 95.0f},
+        {4.10f, 99.0f},
+        {4.12f, 100.0f},
+      {4.20f, 100.0f},
+  };
+
+  constexpr size_t curveCount = sizeof(BATTERY_CURVE) / sizeof(BATTERY_CURVE[0]);
+  if (vbat <= BATTERY_CURVE[0].voltage) {
+    return 0.0f;
+  }
+  if (vbat >= BATTERY_CURVE[curveCount - 1].voltage) {
+    return 100.0f;
+  }
+
+  for (size_t i = 1; i < curveCount; ++i) {
+    const BatteryPoint &prev = BATTERY_CURVE[i - 1];
+    const BatteryPoint &next = BATTERY_CURVE[i];
+    if (vbat <= next.voltage) {
+      float span = next.voltage - prev.voltage;
+      if (span <= 0.0f) {
+        return next.percent;
+      }
+      float ratio = (vbat - prev.voltage) / span;
+      return prev.percent + (ratio * (next.percent - prev.percent));
+    }
+  }
+
+  return 100.0f;
+}
+
 int batteryPercentFromVoltage(float vbat) {
-  // Piecewise Li-ion approximation for more realistic percentage behavior.
-  if (vbat <= BATTERY_EMPTY_VOLTAGE) return 0;
-  if (vbat <= 3.50f) return static_cast<int>((vbat - BATTERY_EMPTY_VOLTAGE) / 0.30f * 10.0f);
-  if (vbat <= 3.70f) return 10 + static_cast<int>((vbat - 3.50f) / 0.20f * 20.0f);
-  if (vbat <= 3.85f) return 30 + static_cast<int>((vbat - 3.70f) / 0.15f * 30.0f);
-  if (vbat <= 4.00f) return 60 + static_cast<int>((vbat - 3.85f) / 0.15f * 20.0f);
-  if (vbat <= BATTERY_FULL_VOLTAGE) return 80 + static_cast<int>((vbat - 4.00f) / 0.20f * 20.0f);
-  return 100;
+  float pct = batteryPercentFromVoltageFloat(vbat);
+  int roundedPct = static_cast<int>(lroundf(pct));
+  return constrain(roundedPct, 0, 100);
 }
 
 int batteryWarningLevel(float vbat, int pct) {
-  if (pct <= BATTERY_CRITICAL_PERCENT || vbat <= 3.35f) {
+  if (pct <= BATTERY_CRITICAL_PERCENT || vbat <= 2.70f) {
     return 2;
   }
   if (pct <= BATTERY_LOW_PERCENT || vbat <= BATTERY_LOW_VOLTAGE) {
@@ -580,7 +724,7 @@ void drawTallClock(uint8_t hh, uint8_t mm, uint8_t ss) {
   int tx = VISUAL_CENTER_X - static_cast<int>(w) / 2 - x1;
   int ty = DISPLAY_CENTER_Y - static_cast<int>(h) / 2 - y1;
 
-  gfx->setTextColor(COLOR_MIDBLUE);
+  gfx->setTextColor(currentClockTextColor());
   gfx->setCursor(tx, ty);
   gfx->print(timeBuf);
 }
@@ -644,7 +788,7 @@ void updateDropdownPreviewAnimation() {
 
 void drawBatteryPageStatic() {
   drawHeader("BATTERY", PageBattery);
-  drawCenteredText(48, "1S LiPo status", 1, COLOR_LIGHTGREY);
+  drawCenteredText(48, "Voltage checker", 1, COLOR_LIGHTGREY);
 }
 
 void drawTouchPageStatic() {
@@ -682,6 +826,169 @@ void drawSettingsPageStatic() {
   // Placeholder for settings menu
 }
 
+void drawPickerOverlay() {
+  if (pickerTarget == PickerNone) {
+    return;
+  }
+
+  const int px = 44;
+  const int py = 88;
+  const int pw = 152;
+  const int ph = 108;
+  const int rowY = py + 24;
+  const int rowH = 14;
+  const int visibleRows = 5;
+
+  gfx->fillRoundRect(px, py, pw, ph, 10, COLOR_DARKGREY);
+  gfx->drawRoundRect(px, py, pw, ph, 10, COLOR_CYAN);
+
+  gfx->setTextSize(1);
+  gfx->setTextColor(COLOR_WHITE);
+  drawCenteredText(py + 8, "Select value", 1, COLOR_WHITE);
+
+  gfx->setCursor(px + 12, py + 8);
+  gfx->print("<");
+  gfx->setCursor(px + pw - 16, py + 8);
+  gfx->print(">");
+
+  for (int i = 0; i < visibleRows; ++i) {
+    int value = pickerStartValue + i;
+    if (value > pickerMaxValue) {
+      break;
+    }
+    int y = rowY + i * rowH;
+
+    bool active = false;
+    if (pickerTarget == PickerClockHour && value == settingsEditHour) {
+      active = true;
+    } else if (pickerTarget == PickerClockMinute && value == settingsEditMinute) {
+      active = true;
+    } else if (pickerTarget == PickerClockSecond && value == settingsEditSecond) {
+      active = true;
+    } else if (pickerTarget == PickerThemeR && value == clockThemeR) {
+      active = true;
+    } else if (pickerTarget == PickerThemeG && value == clockThemeG) {
+      active = true;
+    } else if (pickerTarget == PickerThemeB && value == clockThemeB) {
+      active = true;
+    }
+
+    if (active) {
+      gfx->fillRoundRect(px + 10, y - 1, pw - 20, rowH - 1, 6, COLOR_CYAN);
+      gfx->setTextColor(COLOR_BLACK);
+    } else {
+      gfx->setTextColor(COLOR_WHITE);
+    }
+
+    char vBuf[8];
+    snprintf(vBuf, sizeof(vBuf), "%d", value);
+    drawCenteredText(y, vBuf, 1, active ? COLOR_BLACK : COLOR_WHITE);
+  }
+}
+
+void openPicker(int target, int currentValue, int maxValue) {
+  pickerTarget = target;
+  pickerMaxValue = maxValue;
+  pickerStartValue = constrain(currentValue - 2, 0, max(0, maxValue - 4));
+}
+
+void closePicker() {
+  pickerTarget = PickerNone;
+  pickerStartValue = 0;
+  pickerMaxValue = 0;
+  pickerDragging = false;
+  pickerDragStartY = -1;
+  pickerDragStartValue = 0;
+  pickerDragStartMs = 0;
+  pickerAutoScrollActive = false;
+  pickerAutoScrollDir = 0;
+  pickerAutoScrollLastStepMs = 0;
+}
+
+void handlePickerDrag(uint16_t rawX, uint16_t rawY, bool touched) {
+  if (pickerTarget == PickerNone) {
+    pickerDragging = false;
+    pickerAutoScrollActive = false;
+    pickerAutoScrollDir = 0;
+    return;
+  }
+
+  int sx = 0, sy = 0;
+  mapTouchRawToScreen(rawX, rawY, sx, sy);
+
+  const bool rgbPicker = (pickerTarget == PickerThemeR || pickerTarget == PickerThemeG ||
+                          pickerTarget == PickerThemeB);
+  constexpr uint32_t PICKER_HOLD_AUTOSCROLL_MS = 1500;
+  constexpr uint32_t PICKER_AUTOSCROLL_STEP_MS = 80;
+
+  const int px = 44;
+  const int py = 88;
+  const int pw = 152;
+  const int ph = 108;
+
+  bool insidePicker = (sx >= px && sx <= px + pw && sy >= py && sy <= py + ph);
+  if (touched && insidePicker) {
+    if (!pickerDragging) {
+      pickerDragging = true;
+      pickerDragStartY = sy;
+      pickerDragStartValue = pickerStartValue;
+      pickerDragStartMs = millis();
+      pickerAutoScrollActive = false;
+      pickerAutoScrollDir = 0;
+      pickerAutoScrollLastStepMs = 0;
+    } else {
+      // Match stopwatch drag sensitivity for consistent feel.
+      int dragSteps = (sy - pickerDragStartY) / 10;
+      int newStart = constrain(pickerDragStartValue - dragSteps, 0, max(0, pickerMaxValue - 4));
+      if (newStart != pickerStartValue) {
+        pickerStartValue = newStart;
+        // Redraw only picker overlay to prevent full-screen flicker.
+        drawPickerOverlay();
+      }
+
+      int dragDy = sy - pickerDragStartY;
+      if (dragDy <= -8) {
+        pickerAutoScrollDir = 1;
+      } else if (dragDy >= 8) {
+        pickerAutoScrollDir = -1;
+      }
+
+      uint32_t now = millis();
+      if (rgbPicker && !pickerAutoScrollActive && pickerAutoScrollDir != 0 &&
+          (now - pickerDragStartMs >= PICKER_HOLD_AUTOSCROLL_MS)) {
+        pickerAutoScrollActive = true;
+        pickerAutoScrollLastStepMs = now;
+      }
+
+      if (pickerAutoScrollActive && pickerAutoScrollDir != 0 &&
+          (now - pickerAutoScrollLastStepMs >= PICKER_AUTOSCROLL_STEP_MS)) {
+        pickerAutoScrollLastStepMs = now;
+        int autoStart = constrain(pickerStartValue + pickerAutoScrollDir, 0, max(0, pickerMaxValue - 4));
+        if (autoStart != pickerStartValue) {
+          pickerStartValue = autoStart;
+          drawPickerOverlay();
+        }
+      }
+    }
+  } else {
+    pickerDragging = false;
+    pickerAutoScrollActive = false;
+    pickerAutoScrollDir = 0;
+  }
+}
+
+void drawSettingsValueRow(int y, const char *label, int value) {
+  gfx->drawRoundRect(24, y, 192, 30, 8, COLOR_CYAN);
+  gfx->setTextSize(1);
+  gfx->setTextColor(COLOR_WHITE);
+  gfx->setCursor(34, y + 11);
+  gfx->print(label);
+  char valueBuf[12];
+  snprintf(valueBuf, sizeof(valueBuf), "%02d v", value);
+  gfx->setCursor(158, y + 11);
+  gfx->print(valueBuf);
+}
+
 void drawPageStatic(UiPage page) {
   if (page == PageClock) {
     drawClockPageStatic();
@@ -709,6 +1016,58 @@ void drawRoundedIcon(int cx, int cy, int r, const char *label, uint16_t color, b
   gfx->getTextBounds(label, 0, 0, &x1, &y1, &w, &h);
   gfx->setCursor(cx - (w / 2), cy - (h / 2));
   gfx->print(label);
+}
+
+void drawSunIcon(int cx, int cy, int r, uint16_t color, bool selected) {
+  uint16_t borderColor = selected ? COLOR_CYAN : color;
+  gfx->drawCircle(cx, cy, r, borderColor);
+  if (selected) {
+    gfx->drawCircle(cx, cy, r - 1, borderColor);
+  }
+
+  // Simple sun glyph: center disk + short rays.
+  gfx->drawCircle(cx, cy, 6, borderColor);
+  gfx->fillCircle(cx, cy, 3, borderColor);
+  gfx->drawLine(cx, cy - 11, cx, cy - 8, borderColor);
+  gfx->drawLine(cx, cy + 8, cx, cy + 11, borderColor);
+  gfx->drawLine(cx - 11, cy, cx - 8, cy, borderColor);
+  gfx->drawLine(cx + 8, cy, cx + 11, cy, borderColor);
+  gfx->drawLine(cx - 8, cy - 8, cx - 6, cy - 6, borderColor);
+  gfx->drawLine(cx + 6, cy + 6, cx + 8, cy + 8, borderColor);
+  gfx->drawLine(cx + 6, cy - 6, cx + 8, cy - 8, borderColor);
+  gfx->drawLine(cx - 8, cy + 8, cx - 6, cy + 6, borderColor);
+}
+
+void drawCogIcon(int cx, int cy, int r, uint16_t color, bool selected) {
+  uint16_t borderColor = selected ? COLOR_CYAN : color;
+  gfx->drawCircle(cx, cy, r, borderColor);
+  if (selected) {
+    gfx->drawCircle(cx, cy, r - 1, borderColor);
+  }
+
+  gfx->drawCircle(cx, cy, 7, borderColor);
+  gfx->fillCircle(cx, cy, 2, borderColor);
+  gfx->drawLine(cx, cy - 11, cx, cy - 8, borderColor);
+  gfx->drawLine(cx, cy + 8, cx, cy + 11, borderColor);
+  gfx->drawLine(cx - 11, cy, cx - 8, cy, borderColor);
+  gfx->drawLine(cx + 8, cy, cx + 11, cy, borderColor);
+  gfx->drawLine(cx - 8, cy - 8, cx - 6, cy - 6, borderColor);
+  gfx->drawLine(cx + 6, cy + 6, cx + 8, cy + 8, borderColor);
+  gfx->drawLine(cx + 6, cy - 6, cx + 8, cy - 8, borderColor);
+  gfx->drawLine(cx - 8, cy + 8, cx - 6, cy + 6, borderColor);
+}
+
+void drawClockIcon(int cx, int cy, int r, uint16_t color, bool selected) {
+  uint16_t borderColor = selected ? COLOR_CYAN : color;
+  gfx->drawCircle(cx, cy, r, borderColor);
+  if (selected) {
+    gfx->drawCircle(cx, cy, r - 1, borderColor);
+  }
+
+  gfx->drawCircle(cx, cy, 8, borderColor);
+  gfx->drawLine(cx, cy, cx, cy - 5, borderColor);
+  gfx->drawLine(cx, cy, cx + 4, cy + 2, borderColor);
+  gfx->fillCircle(cx, cy, 1, borderColor);
 }
 
 uint32_t currentStopwatchMs() {
@@ -818,24 +1177,24 @@ void updateControlPanelStopwatchLive() {
 void drawControlPanel() {
   gfx->fillScreen(COLOR_BLACK);
   drawCenteredText(34, "Control Panel", 2, COLOR_WHITE);
+
+  bool settingsActive = (settingsMenuSelected == SettingsRoot ||
+                         settingsMenuSelected == SettingsClockAdjust ||
+                         settingsMenuSelected == SettingsThemeColor);
   
-  drawRoundedIcon(48, 100, 20, "SET", COLOR_CYAN, settingsMenuSelected == SettingsClockAdjust);
-  drawRoundedIcon(120, 100, 20, "SW", COLOR_ORANGE_MID_DARK, false);
-  drawRoundedIcon(192, 100, 20, "THM", COLOR_GREEN, false);
-  
-  gfx->setTextSize(1);
-  gfx->setTextColor(COLOR_LIGHTGREY);
-  gfx->setCursor(26, 126);
-  gfx->print("Settings");
-  gfx->setCursor(104, 126);
-  gfx->print("Stopwatch");
-  gfx->setCursor(176, 126);
-  gfx->print("Theme");
+  drawCogIcon(38, 100, 18, COLOR_CYAN, settingsActive);
+  drawClockIcon(88, 100, 18, COLOR_ORANGE_MID_DARK, false);
+  drawRoundedIcon(138, 100, 18, "THM", COLOR_GREEN, false);
+  drawSunIcon(188, 100, 18, COLOR_YELLOW, settingsMenuSelected == SettingsBrightness);
 
   const char *themeName = (clockMode == 0) ? "Digital" : ((clockMode == 1) ? "Analog" : "Tall");
   char themeLine[24];
   snprintf(themeLine, sizeof(themeLine), "Mode: %s", themeName);
   drawCenteredText(162, themeLine, 1, COLOR_CYAN);
+
+  char blLine[24];
+  snprintf(blLine, sizeof(blLine), "BL: %d%%", (brightnessLevel * 100) / 255);
+  drawCenteredText(176, blLine, 1, COLOR_YELLOW);
   
   gfx->setTextSize(1);
   gfx->setTextColor(COLOR_LIGHTGREY);
@@ -846,56 +1205,125 @@ void drawControlPanel() {
 void drawSettingsMenu() {
   gfx->fillScreen(COLOR_BLACK);
   drawCenteredText(20, "Settings", 2, COLOR_WHITE);
-  
-  gfx->fillRect(30, 70, 180, 40, settingsMenuSelected == SettingsClockAdjust ? COLOR_CYAN : COLOR_DARKGREY);
-  gfx->setTextSize(1);
-  gfx->setTextColor(settingsMenuSelected == SettingsClockAdjust ? COLOR_BLACK : COLOR_WHITE);
-  gfx->setCursor(50, 85);
-  gfx->print("Adjust Clock");
-  
+
+  gfx->fillRoundRect(24, 74, 192, 38, 10, COLOR_DARKGREY);
+  gfx->drawRoundRect(24, 74, 192, 38, 10, COLOR_CYAN);
+  drawCenteredText(88, "Clock Adjust", 1, COLOR_WHITE);
+
+  gfx->fillRoundRect(24, 122, 192, 38, 10, COLOR_DARKGREY);
+  gfx->drawRoundRect(24, 122, 192, 38, 10, COLOR_GREEN);
+  drawCenteredText(136, "Clock Color", 1, COLOR_WHITE);
+
   gfx->setTextSize(1);
   gfx->setTextColor(COLOR_LIGHTGREY);
-  gfx->setCursor(30, 180);
-  gfx->print("Swipe up to go back");
+  drawCenteredText(186, "Tap option to open", 1, COLOR_LIGHTGREY);
 }
 
 void drawClockAdjustPage() {
   gfx->fillScreen(COLOR_BLACK);
   drawCenteredText(20, "Adjust Clock", 2, COLOR_WHITE);
-  
-  uint32_t seconds = currentClockSeconds();
-  int hh = (seconds / 3600) % 24;
-  int mm = (seconds / 60) % 60;
-  int ss = seconds % 60;
-  
   char timeBuf[16];
-  snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d", hh, mm, ss);
-  gfx->fillRoundRect(40, 64, 160, 42, 10, COLOR_DARKGREY);
+  snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d", settingsEditHour, settingsEditMinute,
+           settingsEditSecond);
+  gfx->fillRoundRect(40, 56, 160, 34, 10, COLOR_DARKGREY);
   drawCenteredText(78, timeBuf, 3, COLOR_CYAN);
-  
-  gfx->drawRoundRect(24, 122, 60, 34, 8, COLOR_CYAN);
-  gfx->setTextSize(1);
-  gfx->setTextColor(COLOR_CYAN);
-  gfx->setCursor(38, 136);
-  gfx->print("-hour");
-  
-  gfx->drawRoundRect(156, 122, 60, 34, 8, COLOR_CYAN);
-  gfx->setTextSize(1);
-  gfx->setTextColor(COLOR_CYAN);
-  gfx->setCursor(170, 136);
-  gfx->print("+hour");
-  
-  gfx->drawRoundRect(24, 164, 60, 34, 8, COLOR_GREEN);
-  gfx->setTextSize(1);
-  gfx->setTextColor(COLOR_GREEN);
-  gfx->setCursor(32, 178);
-  gfx->print("-minute");
-  
-  gfx->drawRoundRect(156, 164, 60, 34, 8, COLOR_GREEN);
-  gfx->setTextSize(1);
-  gfx->setTextColor(COLOR_GREEN);
-  gfx->setCursor(164, 178);
-  gfx->print("+minute");
+
+  drawSettingsValueRow(100, "Hour", settingsEditHour);
+  drawSettingsValueRow(136, "Minute", settingsEditMinute);
+  drawSettingsValueRow(172, "Second", settingsEditSecond);
+
+  gfx->fillRoundRect(84, 206, 72, 24, 8, COLOR_CYAN);
+  drawCenteredText(213, "SAVE", 1, COLOR_BLACK);
+
+  drawPickerOverlay();
+}
+
+void drawThemeColorPage() {
+  auto drawColorSliderRow = [&](int topY, const char *label, int value, uint16_t frameColor,
+                                bool clearRow) {
+    const int rowX = 24;
+    const int rowW = 192;
+    const int rowH = 34;
+    const int sliderX = 52;
+    const int sliderW = 136;
+    const int sliderH = 10;
+    const int sliderY = topY + 16;
+
+    if (clearRow) {
+      gfx->fillRect(rowX - 1, topY - 1, rowW + 2, rowH + 2, COLOR_BLACK);
+    }
+
+    gfx->drawRoundRect(rowX, topY, rowW, rowH, 8, frameColor);
+    gfx->setTextSize(1);
+    gfx->setTextColor(frameColor);
+    gfx->setCursor(34, topY + 12);
+    gfx->print(label);
+
+    gfx->fillRoundRect(sliderX, sliderY, sliderW, sliderH, 5, COLOR_DARKGREY);
+    int fillW = map(value, 0, 255, 0, sliderW);
+    fillW = constrain(fillW, 0, sliderW);
+    if (fillW > 0) {
+      gfx->fillRoundRect(sliderX, sliderY, fillW, sliderH, 5, frameColor);
+    }
+
+    int knobX = sliderX + fillW;
+    knobX = constrain(knobX, sliderX + 5, sliderX + sliderW - 5);
+    gfx->fillCircle(knobX, sliderY + (sliderH / 2), 9, COLOR_WHITE);
+    gfx->drawCircle(knobX, sliderY + (sliderH / 2), 9, frameColor);
+
+    char vBuf[8];
+    snprintf(vBuf, sizeof(vBuf), "%3d", value);
+    gfx->setTextColor(COLOR_WHITE);
+    gfx->setCursor(194, topY + 12);
+    gfx->print(vBuf);
+  };
+
+  auto drawThemePreview = [&]() {
+    uint16_t preview = currentClockTextColor();
+    gfx->fillRoundRect(24, 184, 52, 18, 6, preview);
+    gfx->drawRoundRect(24, 184, 52, 18, 6, COLOR_WHITE);
+  };
+
+  gfx->fillScreen(COLOR_BLACK);
+  drawCenteredText(20, "Clock Color", 2, COLOR_WHITE);
+
+  drawColorSliderRow(68, "R", clockThemeR, COLOR_RED, false);
+  drawColorSliderRow(108, "G", clockThemeG, COLOR_GREEN, false);
+  drawColorSliderRow(148, "B", clockThemeB, COLOR_MIDBLUE, false);
+  drawThemePreview();
+
+  gfx->fillRoundRect(84, 206, 72, 24, 8, COLOR_CYAN);
+  drawCenteredText(213, "SAVE", 1, COLOR_BLACK);
+}
+
+void drawBrightnessPage() {
+  gfx->fillScreen(COLOR_BLACK);
+  drawCenteredText(20, "Brightness", 2, COLOR_WHITE);
+
+  char levelBuf[24];
+  snprintf(levelBuf, sizeof(levelBuf), "%d%%", (brightnessLevel * 100) / 255);
+  gfx->fillRoundRect(70, 56, 100, 42, 10, COLOR_DARKGREY);
+  drawCenteredText(78, levelBuf, 3, COLOR_YELLOW);
+
+  const int sliderX = 24;
+  const int sliderY = 132;
+  const int sliderW = 192;
+  const int sliderH = 14;
+  const int minBrightness = 16;
+  const int maxBrightness = 255;
+
+  gfx->fillRoundRect(sliderX, sliderY, sliderW, sliderH, 7, COLOR_DARKGREY);
+  int fillW = map(brightnessLevel, minBrightness, maxBrightness, 0, sliderW);
+  fillW = constrain(fillW, 0, sliderW);
+  if (fillW > 0) {
+    gfx->fillRoundRect(sliderX, sliderY, fillW, sliderH, 7, COLOR_YELLOW);
+  }
+
+  int knobX = sliderX + fillW;
+  knobX = constrain(knobX, sliderX + 7, sliderX + sliderW - 7);
+  int knobY = sliderY + (sliderH / 2);
+  gfx->fillCircle(knobX, knobY, 9, COLOR_WHITE);
+  gfx->drawCircle(knobX, knobY, 9, COLOR_CYAN);
 
   gfx->fillRoundRect(84, 206, 72, 24, 8, COLOR_CYAN);
   drawCenteredText(213, "SAVE", 1, COLOR_BLACK);
@@ -997,8 +1425,9 @@ void updateClockPage() {
   uint8_t ss = static_cast<uint8_t>(totalSeconds % 60);
 
   float vbat = readBatteryVoltage();
-  int pct = batteryPercentFromVoltage(vbat);
+  int pct = stableBatteryPercent(vbat);
   int warnLevel = batteryWarningLevel(vbat, pct);
+  uint16_t clockColor = currentClockTextColor();
 
   if (clockMode == 0) {
     if (pct != lastClockPct) {
@@ -1012,7 +1441,7 @@ void updateClockPage() {
       gfx->fillRect(CONTENT_X, 84, CONTENT_W, 38, COLOR_BLACK);
       char timeBuf[16];
       snprintf(timeBuf, sizeof(timeBuf), "%02u:%02u:%02u", hh, mm, ss);
-      drawCenteredText(95, timeBuf, 3, COLOR_CYAN);
+      drawCenteredText(95, timeBuf, 3, clockColor);
       lastClockSecond = timeKey;
     }
   } else if (clockMode == 1) {
@@ -1028,9 +1457,10 @@ void updateClockPage() {
 
 void updateBatteryPage() {
   float vbat = readBatteryVoltage();
-  int pct = batteryPercentFromVoltage(vbat);
+  int pct = stableBatteryPercent(vbat);
   int centivolts = static_cast<int>(vbat * 100.0f + 0.5f);
   int warnLevel = batteryWarningLevel(vbat, pct);
+  bool usbConnected = usbPowerConnected();
 
   if (pct != lastBatteryPct) {
     gfx->fillRect(76, 74, 88, 42, COLOR_BLACK);
@@ -1038,23 +1468,43 @@ void updateBatteryPage() {
     lastBatteryPct = pct;
   }
 
-  if (centivolts != lastBatteryCentivolts) {
-    gfx->fillRect(100, 130, 60, 12, COLOR_BLACK);
-    char voltBuf[16];
-    snprintf(voltBuf, sizeof(voltBuf), "%.2fV", vbat);
-    gfx->setCursor(100, 133);
+  if (centivolts != lastBatteryCentivolts || warnLevel != lastBatteryWarnLevel || usbConnected != lastBatteryUsbConnected) {
+    gfx->fillRect(0, 126, SCREEN_W, 13, COLOR_BLACK);
+    gfx->fillRect(0, 144, SCREEN_W, 13, COLOR_BLACK);
+    gfx->fillRect(0, 162, SCREEN_W, 13, COLOR_BLACK);
+    gfx->fillRect(0, 180, SCREEN_W, 13, COLOR_BLACK);
+    gfx->fillRect(0, 198, SCREEN_W, 13, COLOR_BLACK);
+
+    char line[40];
+    snprintf(line, sizeof(line), "Voltage: %.2fV", vbat);
+    gfx->setCursor(12, 130);
     gfx->setTextColor(COLOR_CYAN);
     gfx->setTextSize(1);
-    gfx->print(voltBuf);
-    if (warnLevel == 2) {
-      drawCenteredText(180, "Critical: recharge now", 1, COLOR_RED);
-    } else if (warnLevel == 1) {
-      drawCenteredText(180, "Low: recharge soon", 1, COLOR_YELLOW);
-    } else {
-      drawCenteredText(180, "3.2V empty  4.2V full", 1, COLOR_LIGHTGREY);
-    }
-    drawCenteredText(194, "3.7V nominal  200mAh pack", 1, COLOR_LIGHTGREY);
+    gfx->print(line);
+
+    snprintf(line, sizeof(line), "Battery: %d%%", pct);
+    gfx->setCursor(12, 148);
+    gfx->setTextColor(COLOR_WHITE);
+    gfx->print(line);
+
+    snprintf(line, sizeof(line), usbConnected ? "USB power: connected" : "USB power: disconnected");
+    gfx->setCursor(12, 166);
+    gfx->setTextColor(usbConnected ? COLOR_YELLOW : COLOR_LIGHTGREY);
+    gfx->print(line);
+
+    snprintf(line, sizeof(line), usbConnected ? "Status: charging" : "Status: battery only");
+    gfx->setCursor(12, 184);
+    gfx->setTextColor(usbConnected ? COLOR_YELLOW : COLOR_LIGHTGREY);
+    gfx->print(line);
+
+    snprintf(line, sizeof(line), "Voltage checker");
+    gfx->setCursor(12, 202);
+    gfx->setTextColor(COLOR_LIGHTGREY);
+    gfx->print(line);
+
     lastBatteryCentivolts = centivolts;
+    lastBatteryWarnLevel = warnLevel;
+    lastBatteryUsbConnected = usbConnected;
   }
 }
 
@@ -1137,23 +1587,28 @@ void handleSettingsTouch(uint16_t rawX, uint16_t rawY, bool touched) {
 }
 
 void handleControlPanelTouch(uint16_t rawX, uint16_t rawY, bool touched) {
-  if (!controlPanelVisible || !touched) {
+  if (!controlPanelVisible || !touched || settingsMenuSelected != SettingsNone) {
     return;
   }
 
   int sx = 0, sy = 0;
   mapTouchRawToScreen(rawX, rawY, sx, sy);
   
-  if (sx >= 28 && sx <= 68 && sy >= 80 && sy <= 120) {
-    settingsMenuSelected = SettingsClockAdjust;
+  if (sx >= 20 && sx <= 56 && sy >= 82 && sy <= 118) {
+    settingsMenuSelected = SettingsRoot;
+    settingsTouchLatch = true;
+    closePicker();
     drawSettingsMenu();
-  } else if (sx >= 100 && sx <= 140 && sy >= 80 && sy <= 120) {
+  } else if (sx >= 70 && sx <= 106 && sy >= 82 && sy <= 118) {
     controlPanelVisible = false;
     settingsMenuSelected = SettingsNone;
     showPage(PageStopwatch);
-  } else if (sx >= 172 && sx <= 212 && sy >= 80 && sy <= 120) {
+  } else if (sx >= 120 && sx <= 156 && sy >= 82 && sy <= 118) {
     clockMode = (clockMode + 1) % 3;
     drawControlPanel();
+  } else if (sx >= 170 && sx <= 206 && sy >= 82 && sy <= 118) {
+    settingsMenuSelected = SettingsBrightness;
+    drawBrightnessPage();
   }
 }
 
@@ -1242,17 +1697,31 @@ void updateStopwatchPage() {
 }
 
 void handleSettingsMenuTouch(uint16_t rawX, uint16_t rawY, bool touched) {
-  if (settingsMenuSelected == SettingsNone || !touched) {
+  if (settingsMenuSelected != SettingsRoot || !touched) {
+    return;
+  }
+
+  // Require finger release + next tap after opening Settings from control panel.
+  if (settingsTouchLatch) {
+    settingsTouchLatch = false;
     return;
   }
 
   int sx = 0, sy = 0;
   mapTouchRawToScreen(rawX, rawY, sx, sy);
-  
-  if (sx >= 30 && sx <= 210 && sy >= 70 && sy <= 110) {
-    if (settingsMenuSelected == SettingsClockAdjust) {
-      drawClockAdjustPage();
-    }
+
+  if (sx >= 24 && sx <= 216 && sy >= 74 && sy <= 112) {
+    uint32_t seconds = currentClockSeconds();
+    settingsEditHour = static_cast<int>((seconds / 3600UL) % 24UL);
+    settingsEditMinute = static_cast<int>((seconds / 60UL) % 60UL);
+    settingsEditSecond = static_cast<int>(seconds % 60UL);
+    closePicker();
+    settingsMenuSelected = SettingsClockAdjust;
+    drawClockAdjustPage();
+  } else if (sx >= 24 && sx <= 216 && sy >= 122 && sy <= 160) {
+    closePicker();
+    settingsMenuSelected = SettingsThemeColor;
+    drawThemeColorPage();
   }
 }
 
@@ -1263,36 +1732,229 @@ void handleClockAdjustTouch(uint16_t rawX, uint16_t rawY, bool touched) {
 
   int sx = 0, sy = 0;
   mapTouchRawToScreen(rawX, rawY, sx, sy);
-  
-  uint32_t seconds = currentClockSeconds();
-  int hh = (seconds / 3600) % 24;
-  int mm = (seconds / 60) % 60;
-  
-  if (sx >= 24 && sx <= 84 && sy >= 122 && sy <= 156) {
-    hh = (hh + 23) % 24;
-    setClockTime(hh, mm, 0);
+
+  if (pickerTarget != PickerNone) {
+    const int px = 44;
+    const int py = 88;
+    const int pw = 152;
+    const int ph = 108;
+    const int rowY = py + 24;
+    const int rowH = 14;
+
+    if (sx >= px + 6 && sx <= px + 24 && sy >= py + 4 && sy <= py + 20) {
+      pickerStartValue = max(0, pickerStartValue - 1);
+      drawClockAdjustPage();
+      return;
+    }
+    if (sx >= px + pw - 24 && sx <= px + pw - 6 && sy >= py + 4 && sy <= py + 20) {
+      pickerStartValue = min(max(0, pickerMaxValue - 4), pickerStartValue + 1);
+      drawClockAdjustPage();
+      return;
+    }
+    if (sx >= px + 10 && sx <= px + pw - 10 && sy >= rowY && sy <= rowY + rowH * 5) {
+      int row = (sy - rowY) / rowH;
+      int selectedValue = pickerStartValue + row;
+      if (selectedValue >= 0 && selectedValue <= pickerMaxValue) {
+        if (pickerTarget == PickerClockHour) {
+          settingsEditHour = selectedValue;
+        } else if (pickerTarget == PickerClockMinute) {
+          settingsEditMinute = selectedValue;
+        } else if (pickerTarget == PickerClockSecond) {
+          settingsEditSecond = selectedValue;
+        }
+      }
+      closePicker();
+      drawClockAdjustPage();
+      return;
+    }
+
+    closePicker();
     drawClockAdjustPage();
-  } else if (sx >= 156 && sx <= 216 && sy >= 122 && sy <= 156) {
-    hh = (hh + 1) % 24;
-    setClockTime(hh, mm, 0);
+    return;
+  }
+
+  if (sx >= 24 && sx <= 216 && sy >= 100 && sy <= 130) {
+    openPicker(PickerClockHour, settingsEditHour, 23);
     drawClockAdjustPage();
-  } else if (sx >= 24 && sx <= 84 && sy >= 164 && sy <= 198) {
-    mm = (mm + 59) % 60;
-    setClockTime(hh, mm, 0);
+  } else if (sx >= 24 && sx <= 216 && sy >= 136 && sy <= 166) {
+    openPicker(PickerClockMinute, settingsEditMinute, 59);
     drawClockAdjustPage();
-  } else if (sx >= 156 && sx <= 216 && sy >= 164 && sy <= 198) {
-    mm = (mm + 1) % 60;
-    setClockTime(hh, mm, 0);
+  } else if (sx >= 24 && sx <= 216 && sy >= 172 && sy <= 202) {
+    openPicker(PickerClockSecond, settingsEditSecond, 59);
     drawClockAdjustPage();
   } else if (sx >= 84 && sx <= 156 && sy >= 206 && sy <= 230) {
+    setClockTime(settingsEditHour, settingsEditMinute, settingsEditSecond);
+    closePicker();
+    settingsMenuSelected = SettingsRoot;
+    drawSettingsMenu();
+  }
+}
+
+void handleThemeColorTouch(uint16_t rawX, uint16_t rawY, bool touched) {
+  if (settingsMenuSelected != SettingsThemeColor) {
+    themeSliderActive = 0;
+    return;
+  }
+
+  // Save is tap-on-release only; slider dragging is continuous while finger is down.
+  if (!touched) {
+    if (themeSliderActive == 0) {
+      int releaseX = 0, releaseY = 0;
+      mapTouchRawToScreen(rawX, rawY, releaseX, releaseY);
+      if (releaseX >= 84 && releaseX <= 156 && releaseY >= 206 && releaseY <= 230) {
+        closePicker();
+        settingsMenuSelected = SettingsRoot;
+        drawSettingsMenu();
+      }
+    }
+    themeSliderActive = 0;
+    return;
+  }
+
+  int sx = 0, sy = 0;
+  mapTouchRawToScreen(rawX, rawY, sx, sy);
+
+  // R/G/B slider hit areas (x from 52..188 maps to 0..255).
+  auto mapSliderValue = [&](int x) {
+    int v = map(x, 52, 188, 0, 255);
+    return constrain(v, 0, 255);
+  };
+
+  bool changed = false;
+
+  // Latch active row while dragging so horizontal movement stays smooth.
+  if (themeSliderActive == 0) {
+    if (sy >= 68 && sy <= 102) {
+      themeSliderActive = 1;
+    } else if (sy >= 108 && sy <= 142) {
+      themeSliderActive = 2;
+    } else if (sy >= 148 && sy <= 182) {
+      themeSliderActive = 3;
+    }
+  }
+
+  int clampedX = constrain(sx, 52, 188);
+  if (themeSliderActive == 1) {
+    int v = mapSliderValue(clampedX);
+    if (v != clockThemeR) {
+      clockThemeR = v;
+      changed = true;
+    }
+  } else if (themeSliderActive == 2) {
+    int v = mapSliderValue(clampedX);
+    if (v != clockThemeG) {
+      clockThemeG = v;
+      changed = true;
+    }
+  } else if (themeSliderActive == 3) {
+    int v = mapSliderValue(clampedX);
+    if (v != clockThemeB) {
+      clockThemeB = v;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    if (themeSliderActive == 1) {
+      gfx->fillRect(23, 67, 194, 36, COLOR_BLACK);
+      gfx->drawRoundRect(24, 68, 192, 34, 8, COLOR_RED);
+      gfx->setTextSize(1);
+      gfx->setTextColor(COLOR_RED);
+      gfx->setCursor(34, 80);
+      gfx->print("R");
+      gfx->fillRoundRect(52, 84, 136, 10, 5, COLOR_DARKGREY);
+      int fillW = map(clockThemeR, 0, 255, 0, 136);
+      fillW = constrain(fillW, 0, 136);
+      if (fillW > 0) {
+        gfx->fillRoundRect(52, 84, fillW, 10, 5, COLOR_RED);
+      }
+      int knobX = constrain(52 + fillW, 57, 183);
+      gfx->fillCircle(knobX, 89, 9, COLOR_WHITE);
+      gfx->drawCircle(knobX, 89, 9, COLOR_RED);
+      char vBuf[8];
+      snprintf(vBuf, sizeof(vBuf), "%3d", clockThemeR);
+      gfx->setTextColor(COLOR_WHITE);
+      gfx->setCursor(194, 80);
+      gfx->print(vBuf);
+    } else if (themeSliderActive == 2) {
+      gfx->fillRect(23, 107, 194, 36, COLOR_BLACK);
+      gfx->drawRoundRect(24, 108, 192, 34, 8, COLOR_GREEN);
+      gfx->setTextSize(1);
+      gfx->setTextColor(COLOR_GREEN);
+      gfx->setCursor(34, 120);
+      gfx->print("G");
+      gfx->fillRoundRect(52, 124, 136, 10, 5, COLOR_DARKGREY);
+      int fillW = map(clockThemeG, 0, 255, 0, 136);
+      fillW = constrain(fillW, 0, 136);
+      if (fillW > 0) {
+        gfx->fillRoundRect(52, 124, fillW, 10, 5, COLOR_GREEN);
+      }
+      int knobX = constrain(52 + fillW, 57, 183);
+      gfx->fillCircle(knobX, 129, 9, COLOR_WHITE);
+      gfx->drawCircle(knobX, 129, 9, COLOR_GREEN);
+      char vBuf[8];
+      snprintf(vBuf, sizeof(vBuf), "%3d", clockThemeG);
+      gfx->setTextColor(COLOR_WHITE);
+      gfx->setCursor(194, 120);
+      gfx->print(vBuf);
+    } else if (themeSliderActive == 3) {
+      gfx->fillRect(23, 147, 194, 36, COLOR_BLACK);
+      gfx->drawRoundRect(24, 148, 192, 34, 8, COLOR_MIDBLUE);
+      gfx->setTextSize(1);
+      gfx->setTextColor(COLOR_MIDBLUE);
+      gfx->setCursor(34, 160);
+      gfx->print("B");
+      gfx->fillRoundRect(52, 164, 136, 10, 5, COLOR_DARKGREY);
+      int fillW = map(clockThemeB, 0, 255, 0, 136);
+      fillW = constrain(fillW, 0, 136);
+      if (fillW > 0) {
+        gfx->fillRoundRect(52, 164, fillW, 10, 5, COLOR_MIDBLUE);
+      }
+      int knobX = constrain(52 + fillW, 57, 183);
+      gfx->fillCircle(knobX, 169, 9, COLOR_WHITE);
+      gfx->drawCircle(knobX, 169, 9, COLOR_MIDBLUE);
+      char vBuf[8];
+      snprintf(vBuf, sizeof(vBuf), "%3d", clockThemeB);
+      gfx->setTextColor(COLOR_WHITE);
+      gfx->setCursor(194, 160);
+      gfx->print(vBuf);
+    }
+
+    uint16_t preview = currentClockTextColor();
+    gfx->fillRoundRect(24, 184, 52, 18, 6, preview);
+    gfx->drawRoundRect(24, 184, 52, 18, 6, COLOR_WHITE);
+  }
+}
+
+void handleBrightnessTouch(uint16_t rawX, uint16_t rawY, bool touched) {
+  if (settingsMenuSelected != SettingsBrightness || !touched) {
+    return;
+  }
+
+  int sx = 0, sy = 0;
+  mapTouchRawToScreen(rawX, rawY, sx, sy);
+
+  if (sx >= 24 && sx <= 216 && sy >= 124 && sy <= 156) {
+    int newBrightness = map(sx, 24, 216, 16, 255);
+    newBrightness = constrain(newBrightness, 16, 255);
+    if (newBrightness != brightnessLevel) {
+      brightnessLevel = newBrightness;
+      applyBrightness();
+      drawBrightnessPage();
+    }
+  } else if (sx >= 84 && sx <= 156 && sy >= 206 && sy <= 230) {
     settingsMenuSelected = SettingsNone;
-    controlPanelVisible = false;
-    showPage(PageClock);
+    drawControlPanel();
   }
 }
 
 void handleSwipe(uint8_t gesture, uint16_t rawY) {
   if (gesture == GestureNone) {
+    return;
+  }
+
+  // Block page/home swipes while picker is open; picker movement is touch-drag handled.
+  if (pickerTarget != PickerNone) {
     return;
   }
 
@@ -1412,15 +2074,38 @@ void updatePageData(uint16_t rawX, uint16_t rawY, uint8_t gesture, bool touched)
   if (dropdownPreviewVisible) {
     return;
   }
+
+  // Picker drag is continuous and independent of tap-release click routing.
+  if (pickerTarget != PickerNone) {
+    handlePickerDrag(rawX, rawY, touched);
+  }
   
-  handleControlPanelTouch(tapRawX, tapRawY, tapRelease);
-  handleSettingsMenuTouch(tapRawX, tapRawY, tapRelease);
-  handleClockAdjustTouch(tapRawX, tapRawY, tapRelease);
-  handleStopwatchPageTouch(tapRawX, tapRawY, tapRelease);
-  
-  if (controlPanelVisible || settingsMenuSelected != SettingsNone) {
+  // Route input only to the active UI layer.
+  if (settingsMenuSelected == SettingsRoot) {
+    handleSettingsMenuTouch(tapRawX, tapRawY, tapRelease);
     return;
   }
+  if (settingsMenuSelected == SettingsClockAdjust) {
+    handleClockAdjustTouch(tapRawX, tapRawY, tapRelease);
+    return;
+  }
+  if (settingsMenuSelected == SettingsThemeColor) {
+    uint16_t themeRawX = tapRelease ? tapRawX : rawX;
+    uint16_t themeRawY = tapRelease ? tapRawY : rawY;
+    handleThemeColorTouch(themeRawX, themeRawY, touched);
+    return;
+  }
+  if (settingsMenuSelected == SettingsBrightness) {
+    handleBrightnessTouch(rawX, rawY, touched);
+    return;
+  }
+
+  if (controlPanelVisible) {
+    handleControlPanelTouch(tapRawX, tapRawY, tapRelease);
+    return;
+  }
+
+  handleStopwatchPageTouch(tapRawX, tapRawY, tapRelease);
 
   if (activePage == PageStopwatch) {
     handleStopwatchLapScroll(rawX, rawY, touched);
@@ -1452,7 +2137,8 @@ void setup() {
   EEPROM.begin(EEPROM_SIZE_BYTES);
 
   pinMode(PIN_TFT_BL, OUTPUT);
-  digitalWrite(PIN_TFT_BL, HIGH);
+  analogWriteRange(255);
+  applyBrightness();
 
   analogReadResolution(12);
   pinMode(PIN_BAT_ADC, INPUT);
@@ -1607,7 +2293,7 @@ void loop() {
   if (now - lastSerialStatusMs >= HEALTH_LOG_INTERVAL_MS) {
     lastSerialStatusMs = now;
     float vbat = readBatteryVoltage();
-    int pct = batteryPercentFromVoltage(vbat);
-    Serial.printf("health page=%u vbat=%.2fV pct=%d\n", static_cast<unsigned>(activePage), vbat, pct);
+    int pct = stableBatteryPercent(vbat);
+    Serial.printf("health page=%u vbat=%.3fV pct=%d usb=%d\n", static_cast<unsigned>(activePage), vbat, pct, usbPowerConnected() ? 1 : 0);
   }
 }
